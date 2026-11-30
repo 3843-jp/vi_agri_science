@@ -128,6 +128,16 @@ export function LoginPage() {
               </div>
             </div>
 
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => navigate('/forgot-password')}
+                className="text-sm font-medium text-brand-700 hover:text-brand-800"
+              >
+                Forgot password?
+              </button>
+            </div>
+
             {error && (
               <p className="rounded-lg bg-status-danger/10 px-3 py-2 text-sm text-status-danger">{error}</p>
             )}
@@ -140,6 +150,17 @@ export function LoginPage() {
               {isSubmitting ? 'Signing in…' : 'Log in'}
             </button>
           </form>
+
+          <p className="mt-6 text-center text-sm text-ink-500">
+            New to VI Agri Science?{' '}
+            <button
+              type="button"
+              onClick={() => navigate('/register')}
+              className="font-semibold text-brand-700 hover:text-brand-800"
+            >
+              Create an account
+            </button>
+          </p>
         </div>
       </div>
     </div>

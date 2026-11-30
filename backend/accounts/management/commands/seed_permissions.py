@@ -21,9 +21,16 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS(f"Seeded {len(PERMISSION_CATALOG)} permissions."))
 
         for role_name, codes in DEFAULT_ROLE_PERMISSIONS.items():
-            role, _ = Role.objects.get_or_create(
+            role, created = Role.objects.get_or_create(
                 name=role_name, defaults={"is_system_role": True, "description": f"System role: {role_name}"}
             )
-            perms = Permission.objects.filter(codename__in=codes)
-            role.permissions.set(perms)
-            self.stdout.write(self.style.SUCCESS(f"Role '{role_name}' -> {perms.count()} permissions."))
+            if created:
+                perms = Permission.objects.filter(codename__in=codes)
+                role.permissions.set(perms)
+                self.stdout.write(self.style.SUCCESS(
+                    f"Created role '{role_name}' -> {perms.count()} permissions."
+                ))
+            else:
+                self.stdout.write(self.style.WARNING(
+                    f"Preserved existing role '{role_name}' and its permissions."
+                ))

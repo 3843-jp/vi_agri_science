@@ -5,9 +5,18 @@ directly (never through a mocked permission check) — the same rule the
 rest of this project follows: the backend is the real security boundary,
 so that's what gets tested.
 """
+import smtplib
+from unittest.mock import patch
+
 from rest_framework.test import APIClient, APITestCase
 from rest_framework import status
 from django.test import override_settings
+from django.core import mail
+from django.contrib.auth.tokens import default_token_generator
+from django.core.management import call_command
+from django.core.cache import cache
+from django.utils.encoding import force_bytes
+from django.utils.http import urlsafe_base64_encode
 from .models import User, Role, Permission
 
 
@@ -21,8 +30,24 @@ def make_role(name, codenames, is_system_role=True):
     return role
 
 
-class AuthenticationTests(APITestCase):
+TEST_CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+        "LOCATION": "vi-agri-science-test-auth-throttles",
+    }
+}
+
+
+class ThrottleIsolatedAPITestCase(APITestCase):
     def setUp(self):
+        super().setUp()
+        cache.clear()
+
+
+@override_settings(CACHES=TEST_CACHES)
+class AuthenticationTests(ThrottleIsolatedAPITestCase):
+    def setUp(self):
+        super().setUp()
         self.role = make_role("TestRole", ["VIEW_CUSTOMER"])
         self.user = User.objects.create_user(username="bob", password="StrongPass123!", role=self.role)
 
@@ -46,6 +71,20 @@ class AuthenticationTests(APITestCase):
         res = self.client.post("/api/auth/login/", {"username": "bob", "password": "StrongPass123!"})
         self.assertEqual(res.status_code, status.HTTP_401_UNAUTHORIZED)
 
+    def test_inactive_employee_cannot_login(self):
+        self.user.is_active_employee = False
+        self.user.save()
+        res = self.client.post("/api/auth/login/", {"username": "bob", "password": "StrongPass123!"})
+        self.assertEqual(res.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_inactive_employee_refresh_is_rejected(self):
+        login = self.client.post("/api/auth/login/", {"username": "bob", "password": "StrongPass123!"})
+        self.assertEqual(login.status_code, status.HTTP_200_OK)
+        self.user.is_active_employee = False
+        self.user.save()
+        refresh = self.client.post("/api/auth/refresh/")
+        self.assertEqual(refresh.status_code, status.HTTP_401_UNAUTHORIZED)
+
     def test_refresh_token_rotation_blacklists_old_token(self):
         """Regression test for a real bug found during the Phase 9 audit:
         BLACKLIST_AFTER_ROTATION was set but rest_framework_simplejwt.token_blacklist
@@ -55,7 +94,7 @@ class AuthenticationTests(APITestCase):
         old_refresh = login.cookies["via_refresh"].value
 
         first = self.client.post("/api/auth/refresh/")
-        self.assertEqual(first.status_code, status.HTTP_200_OK)
+        self.assertEqual(first.status_code, status.HTTP_200_OK, first.data)
         self.assertNotIn("refresh", first.data)
 
         self.client.cookies["via_refresh"] = old_refresh
@@ -89,11 +128,112 @@ class AuthenticationTests(APITestCase):
         )
         self.assertEqual(allowed.status_code, status.HTTP_200_OK)
 
+    def test_public_registration_assigns_viewer_and_returns_jwt(self):
+        viewer = Role.objects.create(name="Viewer", is_system_role=True)
+        res = self.client.post("/api/auth/register/", {
+            "first_name": "New",
+            "last_name": "User",
+            "username": "newuser",
+            "email": "NewUser@example.com",
+            "phone": "9876543210",
+            "password": "AnotherStrongPass123!",
+            "confirm_password": "AnotherStrongPass123!",
+            "role": "Owner/Admin",
+            "is_superuser": True,
+        })
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        user = User.objects.get(username="newuser")
+        self.assertEqual(user.role, viewer)
+        self.assertFalse(user.is_superuser)
+        self.assertFalse(user.is_staff)
+        self.assertIn("access", res.data)
+        self.assertNotIn("refresh", res.data)
+        self.assertIn("via_refresh", res.cookies)
 
-class PermissionEnforcementTests(APITestCase):
+    def test_public_registration_rejects_duplicate_email_case_insensitively(self):
+        Role.objects.create(name="Viewer", is_system_role=True)
+        self.user.email = "taken@example.com"
+        self.user.save()
+        res = self.client.post("/api/auth/register/", {
+            "first_name": "New",
+            "last_name": "User",
+            "username": "newuser",
+            "email": "TAKEN@example.com",
+            "phone": "9876543210",
+            "password": "AnotherStrongPass123!",
+            "confirm_password": "AnotherStrongPass123!",
+        })
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+    @override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend", FRONTEND_URL="https://app.example.com")
+    def test_password_reset_request_is_generic_and_sends_link(self):
+        self.user.email = "bob@example.com"
+        self.user.save()
+        unknown = self.client.post("/api/auth/password-reset/", {"email": "nobody@example.com"})
+        known = self.client.post("/api/auth/password-reset/", {"email": "BOB@example.com"})
+        self.assertEqual(unknown.status_code, status.HTTP_200_OK)
+        self.assertEqual(known.status_code, status.HTTP_200_OK)
+        self.assertEqual(unknown.data["detail"], known.data["detail"])
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn("https://app.example.com/reset-password/", mail.outbox[0].body)
+
+    @override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
+    @patch("accounts.views.send_mail", side_effect=smtplib.SMTPException("SMTP credentials must not be logged"))
+    def test_password_reset_email_failure_keeps_generic_response_and_logs_type(self, send_mail_mock):
+        self.user.email = "bob@example.com"
+        self.user.save()
+        with self.assertLogs("accounts.views", level="ERROR") as captured:
+            response = self.client.post("/api/auth/password-reset/", {"email": "bob@example.com"})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.data["detail"],
+            "If an account exists for that email, a password reset link has been sent.",
+        )
+        self.assertIn("SMTPException", captured.output[0])
+        self.assertNotIn("SMTP credentials", captured.output[0])
+        self.assertFalse(send_mail_mock.call_args.kwargs["fail_silently"])
+
+    def test_password_reset_confirm_rejects_reuse_and_updates_password(self):
+        uid = urlsafe_base64_encode(force_bytes(self.user.pk))
+        token = default_token_generator.make_token(self.user)
+        res = self.client.post("/api/auth/password-reset/confirm/", {
+            "uid": uid,
+            "token": token,
+            "password": "ACompletelyNewPass123!",
+            "confirm_password": "ACompletelyNewPass123!",
+        })
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password("ACompletelyNewPass123!"))
+        reuse = self.client.post("/api/auth/password-reset/confirm/", {
+            "uid": uid,
+            "token": token,
+            "password": "AnotherCompletelyNewPass123!",
+            "confirm_password": "AnotherCompletelyNewPass123!",
+        })
+        self.assertEqual(reuse.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_seed_permissions_preserves_existing_role_permissions(self):
+        viewer = Role.objects.create(name="Viewer", is_system_role=True)
+        custom_permission = Permission.objects.create(codename="CUSTOM_REVIEW_ONLY")
+        viewer.permissions.set([custom_permission])
+
+        call_command("seed_permissions")
+
+        viewer.refresh_from_db()
+        self.assertEqual(
+            list(viewer.permissions.values_list("codename", flat=True)),
+            ["CUSTOM_REVIEW_ONLY"],
+        )
+
+
+@override_settings(CACHES=TEST_CACHES)
+class PermissionEnforcementTests(ThrottleIsolatedAPITestCase):
     """Section 29: verify these through the API directly, not through React."""
 
     def setUp(self):
+        super().setUp()
         self.admin_role = make_role("Owner/Admin", ["MANAGE_USERS", "MANAGE_ROLES", "MANAGE_SETTINGS", "VIEW_AUDIT_LOG"])
         self.staff_role = make_role("Staff", ["VIEW_CUSTOMER"])
         self.admin = User.objects.create_user(username="admin1", password="StrongPass123!", role=self.admin_role)
@@ -133,8 +273,10 @@ class PermissionEnforcementTests(APITestCase):
         self.assertIn(res.status_code, (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN))
 
 
-class UserManagementTests(APITestCase):
+@override_settings(CACHES=TEST_CACHES)
+class UserManagementTests(ThrottleIsolatedAPITestCase):
     def setUp(self):
+        super().setUp()
         self.admin_role = make_role("Owner/Admin", ["MANAGE_USERS", "MANAGE_ROLES", "VIEW_AUDIT_LOG"])
         self.staff_role = make_role("Staff", ["VIEW_CUSTOMER"])
         self.admin = User.objects.create_user(username="admin1", password="StrongPass123!", role=self.admin_role)
@@ -212,11 +354,13 @@ class UserManagementTests(APITestCase):
         self.assertEqual(matching[0]["username"], "admin1")
 
 
-class DataIntegrityOnDeactivationTests(APITestCase):
+@override_settings(CACHES=TEST_CACHES)
+class DataIntegrityOnDeactivationTests(ThrottleIsolatedAPITestCase):
     """Section 26/30: deactivating a user must never remove or orphan
     their historical records."""
 
     def setUp(self):
+        super().setUp()
         self.admin_role = make_role("Owner/Admin", ["MANAGE_USERS", "VIEW_CUSTOMER", "ADD_CUSTOMER"])
         self.admin = User.objects.create_user(username="admin1", password="StrongPass123!", role=self.admin_role)
         login = self.client.post("/api/auth/login/", {"username": "admin1", "password": "StrongPass123!"})

@@ -1,23 +1,36 @@
+import logging
+import smtplib
+
 from rest_framework import viewsets, status
 from rest_framework.views import APIView
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
+from rest_framework.throttling import AnonRateThrottle
 from rest_framework.filters import SearchFilter, OrderingFilter
 from django_filters.rest_framework import DjangoFilterBackend
 from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.contrib.auth.tokens import default_token_generator
+from django.core.mail import send_mail
+from django.db import IntegrityError, transaction
+from django.utils.encoding import force_bytes
+from django.utils.http import urlsafe_base64_encode
+from django.utils.encoding import force_str
+from django.utils.http import urlsafe_base64_decode
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
 from django.middleware.csrf import get_token
+from rest_framework_simplejwt.token_blacklist.models import OutstandingToken, BlacklistedToken
 from rest_framework_simplejwt.exceptions import TokenError
-from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework_simplejwt.tokens import RefreshToken, UntypedToken
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from audit.utils import log_action
 from .models import User, Role, Permission
 from .serializers import (
     UserSerializer, UserCreateSerializer, RoleSerializer,
-    PermissionSerializer, CustomTokenObtainPairSerializer,
+    PermissionSerializer, CustomTokenObtainPairSerializer, PublicRegistrationSerializer,
 )
 from .permissions import HasPermissionCode, IsOwnerOrAdmin
 from .safety import (
@@ -25,6 +38,8 @@ from .safety import (
     would_leave_no_admin_if_user_removed,
     would_leave_no_admin_if_role_loses_manage_users,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _set_refresh_cookie(response, token):
@@ -37,6 +52,23 @@ def _set_refresh_cookie(response, token):
         samesite=settings.JWT_REFRESH_COOKIE_SAMESITE,
         path="/api/auth/",
     )
+
+
+def _blacklist_user_refresh_tokens(user):
+    for outstanding in OutstandingToken.objects.filter(user=user):
+        BlacklistedToken.objects.get_or_create(token=outstanding)
+
+
+class LoginRateThrottle(AnonRateThrottle):
+    scope = "login"
+
+
+class RegistrationRateThrottle(AnonRateThrottle):
+    scope = "registration"
+
+
+class PasswordResetRateThrottle(AnonRateThrottle):
+    scope = "password_reset"
 
 
 @method_decorator(ensure_csrf_cookie, name="dispatch")
@@ -52,11 +84,10 @@ class CsrfTokenView(APIView):
 @method_decorator(csrf_protect, name="dispatch")
 class LoginView(TokenObtainPairView):
     """POST /api/auth/login/ — returns access + refresh tokens plus user/role/permissions.
-    Inactive users are rejected here automatically: SimpleJWT's serializer
-    authenticates via Django's authenticate(), which refuses any user with
-    is_active=False before a token is ever issued — no separate check
-    needed, verified in accounts/tests.py."""
+    Django authentication rejects is_active=False; the custom serializer also
+    rejects employees disabled through is_active_employee."""
     serializer_class = CustomTokenObtainPairSerializer
+    throttle_classes = [LoginRateThrottle]
 
     def post(self, request, *args, **kwargs):
         response = super().post(request, *args, **kwargs)
@@ -76,6 +107,13 @@ class RefreshView(TokenRefreshView):
         try:
             serializer.is_valid(raise_exception=True)
         except TokenError:
+            return Response({"detail": "Token is invalid or blacklisted."}, status=401)
+        try:
+            refresh_token = UntypedToken(refresh)
+            user = get_user_model().objects.get(id=refresh_token["user_id"])
+            if not user.is_active or not user.is_active_employee:
+                return Response({"detail": "Account is inactive."}, status=401)
+        except (User.DoesNotExist, KeyError, TokenError):
             return Response({"detail": "Token is invalid or blacklisted."}, status=401)
         response = Response(serializer.validated_data)
         rotated_refresh = response.data.pop("refresh", None)
@@ -99,6 +137,125 @@ class LogoutView(APIView):
         response = Response({"detail": "Logged out."})
         response.delete_cookie(settings.JWT_REFRESH_COOKIE_NAME, path="/api/auth/")
         return response
+
+
+@method_decorator(csrf_protect, name="dispatch")
+class RegistrationView(APIView):
+    authentication_classes = []
+    permission_classes = []
+    throttle_classes = [RegistrationRateThrottle]
+
+    def post(self, request):
+        serializer = PublicRegistrationSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            default_role = Role.objects.get(name="Viewer")
+        except Role.DoesNotExist:
+            return Response(
+                {"detail": "Public registration is unavailable because the required least-privileged Viewer role is not configured."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        data = serializer.validated_data
+        try:
+            with transaction.atomic():
+                user = User.objects.create_user(
+                    username=data["username"],
+                    email=data["email"],
+                    first_name=data["first_name"].strip(),
+                    last_name=data["last_name"].strip(),
+                    phone=data["phone"],
+                    password=data["password"],
+                    role=default_role,
+                    is_active=True,
+                    is_active_employee=True,
+                    is_superuser=False,
+                    is_staff=False,
+                )
+        except IntegrityError:
+            return Response(
+                {"detail": "A user with this username or email already exists."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        refresh = RefreshToken.for_user(user)
+        response = Response({
+            "access": str(refresh.access_token),
+            "user": UserSerializer(user).data,
+        }, status=status.HTTP_201_CREATED)
+        _set_refresh_cookie(response, str(refresh))
+        return response
+
+
+@method_decorator(csrf_protect, name="dispatch")
+class PasswordResetRequestView(APIView):
+    authentication_classes = []
+    permission_classes = []
+    throttle_classes = [PasswordResetRateThrottle]
+
+    def post(self, request):
+        email = str(request.data.get("email", "")).strip()
+        if email:
+            user = User.objects.filter(email__iexact=email, is_active=True).first()
+            if user:
+                uid = urlsafe_base64_encode(force_bytes(user.pk))
+                token = default_token_generator.make_token(user)
+                reset_url = f"{settings.FRONTEND_URL.rstrip('/')}/reset-password/{uid}/{token}"
+                try:
+                    send_mail(
+                        subject=f"{settings.BUSINESS_NAME} password reset",
+                        message=f"Reset your password using this link: {reset_url}\n\nThis link expires when it is used or Django determines it is no longer valid.",
+                        from_email=settings.DEFAULT_FROM_EMAIL,
+                        recipient_list=[user.email],
+                        fail_silently=False,
+                    )
+                except (OSError, smtplib.SMTPException) as exc:
+                    logger.error("Password reset email delivery failed (%s).", type(exc).__name__)
+
+        return Response({
+            "detail": "If an account exists for that email, a password reset link has been sent."
+        })
+
+
+@method_decorator(csrf_protect, name="dispatch")
+class PasswordResetConfirmView(APIView):
+    authentication_classes = []
+    permission_classes = []
+    throttle_classes = [PasswordResetRateThrottle]
+
+    def post(self, request):
+        uid = str(request.data.get("uid", ""))
+        token = str(request.data.get("token", ""))
+        password = str(request.data.get("password", ""))
+        confirm_password = str(request.data.get("confirm_password", ""))
+
+        if password != confirm_password:
+            return Response(
+                {"confirm_password": "Passwords do not match."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            uid_int = force_str(urlsafe_base64_decode(uid))
+            user = User.objects.get(pk=uid_int, is_active=True)
+        except (User.DoesNotExist, ValueError, TypeError, OverflowError):
+            return Response({"detail": "The password reset link is invalid or has expired."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if not default_token_generator.check_token(user, token):
+            return Response({"detail": "The password reset link is invalid or has expired."}, status=status.HTTP_400_BAD_REQUEST)
+
+        from django.contrib.auth.password_validation import validate_password
+        from django.core.exceptions import ValidationError
+        try:
+            validate_password(password, user)
+        except ValidationError as exc:
+            return Response({"password": list(exc.messages)}, status=status.HTTP_400_BAD_REQUEST)
+
+        user.set_password(password)
+        user.save(update_fields=["password"])
+        _blacklist_user_refresh_tokens(user)
+        return Response({"detail": "Password reset successful. You can now log in."})
 
 
 class MeView(APIView):

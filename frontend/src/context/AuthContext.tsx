@@ -1,13 +1,14 @@
 import { createContext, useCallback, useEffect, useState, type ReactNode } from 'react'
 import { authApi } from '../api/auth'
 import { tokenStore } from '../api/tokenStore'
-import type { User } from '../types'
+import type { RegistrationData, User } from '../types'
 
 interface AuthContextValue {
   user: User | null
   isLoading: boolean
   isAuthenticated: boolean
   login: (username: string, password: string) => Promise<void>
+  register: (payload: RegistrationData) => Promise<void>
   logout: () => Promise<void>
   hasPermission: (code: string) => boolean
 }
@@ -55,6 +56,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(data.user)
   }, [])
 
+  const register = useCallback(async (payload: RegistrationData) => {
+    const data = await authApi.register(payload)
+    tokenStore.setAccess(data.access)
+    setUser(data.user)
+  }, [])
+
   const hasPermission = useCallback(
     (code: string) => {
       if (!user) return false
@@ -66,7 +73,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   return (
     <AuthContext.Provider
-      value={{ user, isLoading, isAuthenticated: !!user, login, logout, hasPermission }}
+      value={{ user, isLoading, isAuthenticated: !!user, login, register, logout, hasPermission }}
     >
       {children}
     </AuthContext.Provider>

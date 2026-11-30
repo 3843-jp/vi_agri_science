@@ -7,6 +7,8 @@ All secrets/config come from environment variables (.env) — never hard-coded.
 from pathlib import Path
 from datetime import timedelta
 from decouple import config, Csv
+from config.cache import validate_shared_auth_cache
+from config.database import resolve_postgres_sslmode
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -97,6 +99,10 @@ if config("USE_SQLITE", default=False, cast=bool):
         }
     }
 else:
+    DB_SSLMODE = resolve_postgres_sslmode(
+        DEBUG,
+        config("DB_SSLMODE", default=""),
+    )
     DATABASES = {
         "default": {
             "ENGINE": "django.db.backends.postgresql",
@@ -105,6 +111,7 @@ else:
             "PASSWORD": config("DB_PASSWORD"),
             "HOST": config("DB_HOST", default="localhost"),
             "PORT": config("DB_PORT", default="5432"),
+            "OPTIONS": {"sslmode": DB_SSLMODE},
         }
     }
 
@@ -182,7 +189,7 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 # ---------------------------------------------------------------------------
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": (
-        "rest_framework_simplejwt.authentication.JWTAuthentication",
+        "accounts.authentication.ActiveEmployeeJWTAuthentication",
     ),
     "DEFAULT_PERMISSION_CLASSES": (
         "rest_framework.permissions.IsAuthenticated",
@@ -197,6 +204,11 @@ REST_FRAMEWORK = {
         "rest_framework.renderers.BrowsableAPIRenderer",
     ),
     "EXCEPTION_HANDLER": "core.exceptions.custom_exception_handler",
+    "DEFAULT_THROTTLE_RATES": {
+        "login": config("LOGIN_THROTTLE_RATE", default="10/min"),
+        "registration": config("REGISTRATION_THROTTLE_RATE", default="5/hour"),
+        "password_reset": config("PASSWORD_RESET_THROTTLE_RATE", default="5/hour"),
+    },
 }
 
 SIMPLE_JWT = {
@@ -225,6 +237,46 @@ JWT_REFRESH_COOKIE_SECURE = config(
     cast=bool,
 )
 JWT_REFRESH_COOKIE_SAMESITE = config("JWT_REFRESH_COOKIE_SAMESITE", default="Lax")
+
+# ---------------------------------------------------------------------------
+# Password recovery and email
+# ---------------------------------------------------------------------------
+EMAIL_BACKEND = config(
+    "EMAIL_BACKEND",
+    default="django.core.mail.backends.console.EmailBackend",
+)
+EMAIL_HOST = config("EMAIL_HOST", default="")
+EMAIL_PORT = config("EMAIL_PORT", default=587, cast=int)
+EMAIL_USE_TLS = config("EMAIL_USE_TLS", default=True, cast=bool)
+EMAIL_HOST_USER = config("EMAIL_HOST_USER", default="")
+EMAIL_HOST_PASSWORD = config("EMAIL_HOST_PASSWORD", default="")
+DEFAULT_FROM_EMAIL = config("DEFAULT_FROM_EMAIL", default=config("BUSINESS_NAME", default="VI Agri Science"))
+FRONTEND_URL = config("FRONTEND_URL", default="http://localhost:5173")
+
+REDIS_URL = config("REDIS_URL", default="")
+REQUIRE_SHARED_AUTH_CACHE = config(
+    "REQUIRE_SHARED_AUTH_CACHE",
+    default=False,
+    cast=bool,
+)
+validate_shared_auth_cache(REQUIRE_SHARED_AUTH_CACHE, REDIS_URL)
+if REDIS_URL:
+    CACHES = {
+        "default": {
+            "BACKEND": "django_redis.cache.RedisCache",
+            "LOCATION": REDIS_URL,
+            "OPTIONS": {
+                "CLIENT_CLASS": "django_redis.client.DefaultClient",
+            },
+        }
+    }
+else:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "vi-agri-science-auth-throttles",
+        }
+    }
 
 # ---------------------------------------------------------------------------
 # Business identity — configurable, not hard-coded into templates/components.
