@@ -14,7 +14,10 @@ from django.test import override_settings
 from django.core import mail
 from django.contrib.auth.tokens import default_token_generator
 from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.core.cache import cache
+from django.db import DatabaseError
+from django.test import TestCase
 from django.utils.encoding import force_bytes
 from django.utils.http import urlsafe_base64_encode
 from .models import User, Role, Permission
@@ -381,3 +384,144 @@ class DataIntegrityOnDeactivationTests(ThrottleIsolatedAPITestCase):
         log = AuditLog.objects.filter(action="CREATE_CUSTOMER").first()
         self.assertIsNotNone(log)
         self.assertEqual(log.user_id, self.admin.id)
+
+
+class SeedViewerRoleCommandTests(TestCase):
+    viewer_permission_codes = {
+        "VIEW_CUSTOMER",
+        "VIEW_PRODUCT",
+        "VIEW_SALE",
+        "VIEW_PAYMENT",
+        "VIEW_EXPENSE",
+        "VIEW_INVENTORY",
+        "VIEW_REPORT",
+        "VIEW_SUPPLIER",
+        "VIEW_PURCHASE",
+    }
+
+    def test_creates_viewer_role_with_system_role_properties(self):
+        call_command("seed_viewer_role")
+
+        viewer = Role.objects.get(name="Viewer")
+        self.assertTrue(viewer.is_system_role)
+        self.assertEqual(viewer.description, "System role: Viewer")
+
+    def test_assigns_exactly_the_nine_read_only_permissions(self):
+        call_command("seed_viewer_role")
+
+        viewer = Role.objects.get(name="Viewer")
+        assigned_codes = set(viewer.permissions.values_list("codename", flat=True))
+        self.assertEqual(assigned_codes, self.viewer_permission_codes)
+        self.assertEqual(viewer.permissions.count(), 9)
+
+    def test_creates_only_missing_viewer_permission_catalog_entries(self):
+        Permission.objects.create(
+            codename="VIEW_CUSTOMER",
+            description="Keep this existing description",
+        )
+        Permission.objects.create(codename="UNRELATED_PERMISSION")
+
+        call_command("seed_viewer_role")
+
+        viewer = Role.objects.get(name="Viewer")
+        self.assertEqual(
+            set(viewer.permissions.values_list("codename", flat=True)),
+            self.viewer_permission_codes,
+        )
+        self.assertEqual(
+            Permission.objects.get(codename="VIEW_CUSTOMER").description,
+            "Keep this existing description",
+        )
+        self.assertTrue(Permission.objects.filter(codename="UNRELATED_PERMISSION").exists())
+        self.assertEqual(
+            Permission.objects.filter(codename__in=self.viewer_permission_codes).count(),
+            9,
+        )
+
+    def test_second_run_does_not_create_duplicates_or_change_permissions(self):
+        call_command("seed_viewer_role")
+        viewer = Role.objects.get(name="Viewer")
+        permissions_before = set(viewer.permissions.values_list("codename", flat=True))
+
+        call_command("seed_viewer_role")
+
+        self.assertEqual(Role.objects.filter(name="Viewer").count(), 1)
+        self.assertEqual(
+            Permission.objects.filter(codename__in=self.viewer_permission_codes).count(),
+            9,
+        )
+        self.assertEqual(
+            set(viewer.permissions.values_list("codename", flat=True)),
+            permissions_before,
+        )
+
+    def test_existing_viewer_properties_and_permissions_are_preserved(self):
+        custom_permission = Permission.objects.create(codename="CUSTOM_VIEW_ONLY")
+        viewer = Role.objects.create(
+            name="Viewer",
+            description="Existing description",
+            is_system_role=False,
+        )
+        viewer.permissions.add(custom_permission)
+
+        call_command("seed_viewer_role")
+
+        viewer.refresh_from_db()
+        self.assertEqual(viewer.description, "Existing description")
+        self.assertFalse(viewer.is_system_role)
+        self.assertEqual(
+            list(viewer.permissions.values_list("codename", flat=True)),
+            ["CUSTOM_VIEW_ONLY"],
+        )
+        self.assertEqual(
+            Permission.objects.filter(codename__in=self.viewer_permission_codes).count(),
+            9,
+        )
+
+    def test_existing_users_and_unrelated_roles_are_unchanged(self):
+        unrelated_permission = Permission.objects.create(codename="UNRELATED_PERMISSION")
+        unrelated_role = Role.objects.create(name="Existing Custom Role")
+        unrelated_role.permissions.add(unrelated_permission)
+        user = User.objects.create_user(
+            username="existing-user",
+            password="StrongPass123!",
+            role=unrelated_role,
+        )
+
+        call_command("seed_viewer_role")
+
+        self.assertEqual(Role.objects.count(), 2)
+        self.assertEqual(Permission.objects.count(), 10)
+        self.assertEqual(User.objects.count(), 1)
+        user.refresh_from_db()
+        unrelated_role.refresh_from_db()
+        self.assertEqual(user.role_id, unrelated_role.id)
+        self.assertEqual(
+            list(unrelated_role.permissions.values_list("codename", flat=True)),
+            ["UNRELATED_PERMISSION"],
+        )
+
+    def test_database_error_rolls_back_role_and_permission_creation(self):
+        with patch(
+            "accounts.management.commands.seed_viewer_role.Permission.objects.get_or_create",
+            side_effect=DatabaseError("simulated database failure"),
+        ):
+            with self.assertRaisesMessage(CommandError, "transaction was rolled back"):
+                call_command("seed_viewer_role")
+
+        self.assertFalse(Role.objects.filter(name="Viewer").exists())
+        self.assertEqual(Permission.objects.count(), 0)
+
+    def test_unexpected_viewer_permission_mapping_fails_without_writes(self):
+        with patch(
+            "accounts.management.commands.seed_viewer_role.DEFAULT_ROLE_PERMISSIONS",
+            {"Viewer": ["MANAGE_USERS"]},
+        ):
+            with self.assertRaisesMessage(
+                CommandError,
+                "does not match the approved read-only permissions",
+            ):
+                call_command("seed_viewer_role")
+
+        self.assertFalse(Role.objects.filter(name="Viewer").exists())
+        self.assertEqual(Permission.objects.count(), 0)
