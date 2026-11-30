@@ -3,6 +3,8 @@ Section 3/28: verify the full data-integrity chain automatically, not just
 manually via curl. This is the single most important guarantee in the
 system — a Sale is never just one row.
 """
+from django.core.cache import cache
+from django.test import override_settings
 from rest_framework.test import APITestCase
 from rest_framework import status
 from accounts.models import User, Role, Permission
@@ -13,6 +15,14 @@ from audit.models import AuditLog
 from .models import Sale
 
 
+TEST_CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+        "LOCATION": "vi-agri-science-test-sales-throttles",
+    }
+}
+
+
 def make_role(name, codenames):
     role = Role.objects.create(name=name, is_system_role=True)
     perms = [Permission.objects.get_or_create(codename=c)[0] for c in codenames]
@@ -20,8 +30,11 @@ def make_role(name, codenames):
     return role
 
 
+@override_settings(CACHES=TEST_CACHES)
 class SaleDataIntegrityChainTests(APITestCase):
     def setUp(self):
+        super().setUp()
+        cache.clear()
         self.role = make_role("Owner/Admin", ["ADD_SALE", "CANCEL_SALE", "UPDATE_SALE", "VIEW_SALE"])
         self.user = User.objects.create_user(username="admin1", password="StrongPass123!", role=self.role)
         login = self.client.post("/api/auth/login/", {"username": "admin1", "password": "StrongPass123!"})

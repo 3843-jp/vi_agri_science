@@ -6,6 +6,7 @@ frontend/dist/
 # Python generated files
 __pycache__/
 *.pyc
+backend/venv-staging/
 
 # Environment files
 .env
